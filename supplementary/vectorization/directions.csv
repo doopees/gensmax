@@ -1,0 +1,7 @@
+run,statistic,rises,matched_rises,drops,matched_drops,flat
+full,median,325,242,109,104,1
+full,p05,325,236,109,105,1
+full,mean,325,201,109,91,1
+pad,median,325,237,109,104,1
+pad,p05,325,234,109,105,1
+pad,mean,325,209,109,92,1

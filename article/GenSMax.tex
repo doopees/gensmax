@@ -1,0 +1,690 @@
+\documentclass[journal,letterpaper]{IEEEtran}
+\usepackage{amsmath,amssymb,booktabs,tikz,cite}
+\usepackage{fontspec}
+\setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,ItalicFont=*-italic,BoldFont=*-bold,BoldItalicFont=*-bolditalic]
+\setmonofont{lmmono10-regular.otf}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={GenSMax: General-Stride Maximum Filtering for Overlapping Max Pooling},pdfauthor={Joan Manuel Conza Mondragón}}
+\definecolor{blueblack}{RGB}{22,70,108}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\newcounter{alg}
+\newcounter{step}
+\newcommand{\step}[1]{\par\noindent\stepcounter{step}\makebox[1.75em][r]{\scriptsize\arabic{step}\quad}#1}
+\newcommand{\kw}[1]{\textbf{#1}}
+\newcommand{\algtitle}[1]{\refstepcounter{alg}\setcounter{step}{0}\hrule\smallskip\noindent\textbf{Algorithm \thealg}\quad #1\par\smallskip\hrule\smallskip}
+\newcommand{\finish}{\par\smallskip\hrule}
+\newcommand{\mx}{\mathcal{M}}
+\newcommand{\base}{\mathrm{B}}
+\newcommand{\plus}{\mathrm{+}}
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+\newcommand{\floor}[1]{\lfloor #1\rfloor}
+\newcommand{\ceil}[1]{\lceil #1\rceil}
+\setlength{\emergencystretch}{1em}
+\begin{document}
+\title{GenSMax: General-Stride Maximum Filtering\\for Overlapping Max Pooling}
+\author{Joan Manuel Conza Mondragón}
+\markboth{GenSMax \quad / \quad Author manuscript}{Conza Mondragón: General-Stride Maximum Filtering}
+\maketitle
+\begin{abstract}
+Two neighboring pooling windows of width $n$ and stride $s$ share $n-s$ samples along the direction of motion. Computing every window independently discards this overlap, whereas computing a dense running maximum produces outputs that striding discards. GenSMax evaluates the requested maxima in independent groups of $\lfloor n/s\rfloor+1$ for $1\le s\le n$. Two scans of the extreme windows supply all interior maxima. The mean comparison count per output in a complete group approaches $2s+1$ as $n$ grows at fixed stride. GenSMax+ shares the reduction of the common interval and saves $(n\bmod s)-1$ comparisons per group when that interval is nonempty. Across 30 parameter pairs with fewer comparisons, the shared reduction consistently improved time in 26 serial CPU cases and 11 GPU cases. We derive the costs, describe the two-dimensional extension and evaluate a group-parallel CUDA implementation on a GeForce RTX 2060. Of 88 configurations of resident single-precision tensors, 37 met a two-run criterion of at least 10\% lower median forward time than both cuDNN and PyTorch. With batch and channels fixed, a $39\times39$ window at stride five lost to cuDNN on $112\times112$ planes and ran $5.10\times$ faster on $320\times320$ planes. The comparison count explains the opportunity for reuse, while the measurements establish its dependence on tensor shape.
+\end{abstract}
+\begin{IEEEkeywords}
+Maximum filtering, max pooling, mathematical morphology, sliding windows, parallel algorithms, CUDA.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{A}{ maximum} over a $15\times15$ window requires 224 comparisons if the samples are reduced independently. Moving the window four columns to the right retains 165 of its 225 samples. A parallel implementation can assign the second window to another thread, but that thread will repeat much of the work. The question is how much of a window to process together with its neighbors before assigning an independent task to a processor.
+
+This question arises in flat rectangular dilation and in max pooling. The former typically requires an output at every position. In the latter, a feature map is often sampled on a coarser grid. Overlapping pooling, for example the $3\times3$ window with stride two used by Krizhevsky \emph{et al.}~\cite{alex}, falls between dense filtering and a partition into disjoint regions. The stride determines both the number of outputs and which partial maxima can be reused. The present study concerns the cost of returning those values. Evaluating the effect of pooling on a trained model is a separate question.
+
+Consider two ways to use a fast unit-stride maximum filter. One can run it over the entire signal and retain every $s$th output. Alternatively, one can space the inputs to the filter $s$ samples apart. The first approach computes unnecessary maxima. The second changes the contents of each window and can miss the largest value. A stride-aware construction must advance the \emph{window} by $s$ but still inspect all relevant input positions.
+
+GenSMax generalizes the grouping scheme of Coltuc, Brulea and Buzuloiu (CBB)~\cite{cbb}. It chooses two windows whose union contains all the windows in a group. Computing the two extreme maxima in opposite directions makes the intermediate results useful for every interior output. When the division of $n$ by $s$ leaves a remainder, even the two extreme windows overlap. GenSMax+ exploits this second source of reuse.
+
+We prove that one comparison suffices for each interior window, derive the exact cost of each variant and bound the saving from sharing the intersection. We then show how independent groups expose parallelism within a line. Two experiments address distinct questions. How well does the comparison count explain the shape of a serial timing curve? Under which window sizes, strides and tensor shapes does a group-parallel CUDA implementation outperform existing pooling routines?
+
+\emph{Provenance.} The algorithms, their original comparison counts and the proposal to parallelize output groups originate in the author's 2021 undergraduate thesis at the Pontificia Universidad Católica del Perú~\cite{thesis}. The presentation here restates those results with explicit proofs and consistent indexing. This follow-up adds an analysis of the oscillations, the relative savings bound, a semilattice observation, the group scheduling model and new CPU and GPU experiments.
+
+\section{Background and related work}
+\subsection{Dense maximum filters}
+Let $x=(x_0,\ldots,x_{L-1})$ be a sequence of real numbers, $L\ge n\ge1$. We use half-open intervals of integer indices and write $\mx(a,b)=\max_{a\le t<b}x_t$ for $a<b$. With positive integer stride $s\le n$, the valid filter returns
+\begin{equation}\label{eq:filter}
+ y_i=\mx(is,is+n),\quad 0\le i<m,\qquad
+ m=1+\floor{(L-n)/s}.
+\end{equation}
+Only complete windows contribute. At $s=n$, all windows are disjoint. At $s=1$, the task is the classical running maximum. A stride larger than the window creates gaps and lies outside the domain considered here.
+
+For the dense case, van Herk~\cite{herk} and Gil and Werman~\cite{gw} showed how to replace a succession of length-$n$ reductions with forward and backward block scans. A window crossing a block boundary consists of a suffix of the first block and a prefix of the second. Partial maxima therefore reduce the work to a constant number of comparisons per output, independent of the window length. Gil and Kimmel~\cite{gk} further reduced the comparison count, and Yuan and Atallah~\cite{ya} obtained $1+o(1)$ comparisons per sample for a running maximum or minimum.
+
+These bounds concern dense output. They also show why a claim of global comparison optimality would be inappropriate for the present algorithm. The appeal of the CBB construction is the regularity of its groups and the absence of state passed between them. It gives a simple starting point for controlling the spacing of the requested outputs.
+
+\subsection{The unit-stride CBB construction}
+Consider $n+1$ consecutive length-$n$ windows starting at $0,1,\ldots,n$. The extreme windows $[0,n)$ and $[n,2n)$ are adjacent. For an interior start $j$, the target is exactly the union of $[j,n)$ and $[n,n+j)$. The first interval is a suffix of the first window and the second is a prefix of the last. Thus a backward and a forward scan supply both operands of the interior maximum~\cite{cbb,bolon}.
+
+The two scans require $2(n-1)$ comparisons. The $n-1$ interior windows cost one comparison each. Charging the entire cost to the $n+1$ outputs gives
+\begin{equation}\label{eq:cbb}
+ C_{\rm CBB}=\frac{3(n-1)}{n+1}.
+\end{equation}
+An important detail is that the two scans yield outputs themselves. Charging a further merge at either extreme would overcount the cost.
+
+\subsection{Changing the stride and the execution unit}
+For $s>1$, keeping $n+1$ outputs would place the last window at $ns$, beyond the end of the first. Keeping the original input block size instead can place the second scan at an index that is not a requested window start. GenSMax uses the last requested start at or before $n$. The two supporting intervals can then intersect. Maximum is idempotent, so this intersection permits reuse without any correction term.
+
+Related work on window aggregation studies how partial results can be shared between successive windows~\cite{survey}. A different design question concerns memory access on the GPU. Thurley and Danell~\cite{gpu} studied CUDA implementations of morphological operations based on van Herk/Gil--Werman filtering. Our implementation retains the separable two-pass structure and schedules groups of strided outputs within a line. The experiments compare forward pooling interfaces and do not benchmark every dense filtering algorithm discussed above.
+
+\section{General-stride maximum filtering}
+\subsection{Choosing the group length}
+Write the Euclidean division of $n$ by $s$ as
+\begin{equation}\label{eq:qr}
+ n=qs+r,\qquad q=\floor{n/s},\quad 0\le r<s.
+\end{equation}
+Set $G=q+1$. Group $p$ contains outputs $pG$ through $pG+q$ whenever all are valid. Its input origin is $b=pGs$. We suppress $b$ when working in group-local coordinates, so $x_t$ in a local expression denotes the original $x_{b+t}$.
+
+\begin{lemma}\label{lem:cover}
+Among consecutive strided windows whose union is covered by the two extreme windows, the largest group has $G$ members.
+\end{lemma}
+\begin{IEEEproof}
+Since $s\le n$, the union of $g$ consecutive windows is the interval $[0,(g-1)s+n)$. The extreme windows cover it precisely when $(g-1)s\le n$. The greatest integer $g$ satisfying this inequality is $q+1$.
+\end{IEEEproof}
+This is the sense in which the vicinity in the thesis title is optimal. The restriction to two extreme windows is essential.
+
+\subsection{Four outputs from two scans}
+For $n=15$ and $s=4$, one obtains $q=3$, $r=3$ and $G=4$. The windows start at $0,4,8,12$. The first scan begins at $x_{14}$ and moves left. Before it reaches $x_0$, it has already computed $\mx(8,15)$ and $\mx(4,15)$. The second scan begins at $x_{12}$ and moves right, passing through $\mx(12,19)$ and $\mx(12,23)$ on its way to $\mx(12,27)$. The two missing outputs are
+\begin{align}
+ y_1&=\max\{\mx(4,15),\mx(12,19)\},\nonumber\\
+ y_2&=\max\{\mx(8,15),\mx(12,23)\}.\label{eq:example}
+\end{align}
+Both operands in each pair include $x_{12},x_{13},x_{14}$. Counting a value twice inside a maximum leaves the result unchanged. Figure~\ref{fig:windows} depicts the same decomposition without suppressing the repeated interval.
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[x=.272cm,y=.58cm,font=\footnotesize]
+\fill[black!12](12,-.42)rectangle(15,3.6);
+\foreach \j in {0,1,2,3}{
+\node[left] at (-.4,3-\j){$y_{\j}$};
+\draw[thin] (4*\j,3-\j-.28) rectangle (4*\j+15,3-\j+.28);}
+\foreach \j in {0,1,2}{\draw[blueblack,very thick,->](15,3-\j+.11)--(4*\j,3-\j+.11);}
+\foreach \j in {1,2,3}{\draw[thick,densely dashed,->](12,3-\j-.11)--(4*\j+15,3-\j-.11);}
+\foreach \a in {0,4,8,12,15,19,23,27}{\draw (\a,-.55)--(\a,-.7);\node[below] at (\a,-.7){\a};}
+\draw(0,-.55)--(27,-.55);
+\node[above] at (13.5,3.6){$r=3$};
+\end{tikzpicture}
+\caption{Group for $n=15$, $s=4$. Solid arrows mark suffixes of the first window. Dashed arrows mark prefixes of the last. Endpoints are exclusive on the right. The shaded samples contribute to all four outputs.}\label{fig:windows}
+\end{figure}
+
+\subsection{Recurrences and correctness}
+Define the reverse scan by $z_{n-1}=x_{n-1}$ and
+\begin{equation}\label{eq:left}
+ z_t=\max(x_t,z_{t+1}),\qquad t=n-2,\ldots,0.
+\end{equation}
+Use a prefix \emph{length} for the forward scan. With $e=qs$ and $w_1=x_e$, set
+\begin{equation}\label{eq:right}
+ w_\ell=\max(w_{\ell-1},x_{e+\ell-1}),\qquad 2\le\ell\le n.
+\end{equation}
+Only $z_{js}$ and $w_{r+js}$ for $1\le j<q$ must survive until the interior outputs are formed. In particular, no prefix of length zero is used when $r=0$.
+
+\begin{theorem}\label{th:base}
+For every complete group, GenSMax returns the outputs of~\eqref{eq:filter} by the rule
+\begin{equation}\label{eq:merge}
+ y_{pG+j}=\begin{cases}
+ z_0,&j=0,\\
+ \max(z_{js},w_{r+js}),&0<j<q,\\
+ w_n,&j=q.
+ \end{cases}
+\end{equation}
+\end{theorem}
+\begin{IEEEproof}
+Induction on the scan length gives $z_t=\mx(t,n)$ and $w_\ell=\mx(e,e+\ell)$. For an interior $j$, $e+r+js=n+js$. Thus the second interval ends at the requested right endpoint. Since $js\le e\le n$, the union
+\[
+ [js,n)\cup[e,n+js)=[js,n+js)
+\]
+has no gap. The maximum of the two interval maxima is the maximum of this union. The endpoints follow directly from the two scan invariants.
+\end{IEEEproof}
+
+\begin{figure}[!t]
+\small
+\algtitle{GenSMax, independent extreme scans}\label{alg:base}
+\noindent\textbf{Input} $x[0:L)$, $1\le s\le n\le L$. \textbf{Output} $y[0:m)$.
+\step{$(q,r)\gets\operatorname{divmod}(n,s)$, $G\gets q+1$, $e\gets qs$}
+\step{$m\gets 1+\floor{(L-n)/s}$}
+\step{\kw{for} $a=0,G,2G,\ldots <m$ \kw{do}}
+\step{\quad $b\gets as$, $v\gets\min(G,m-a)$}
+\step{\quad $u\gets x_{b+n-1}$}
+\step{\quad \kw{for} $t=n-1$ \kw{down to} $0$ \kw{do}}
+\step{\qquad \kw{if} $t<n-1$ \kw{then} $u\gets\max(u,x_{b+t})$}
+\step{\qquad \kw{if} $t=js$ for $1\le j<\min(q,v)$ \kw{then} $Z_j\gets u$}
+\step{\quad $y_a\gets u$}
+\step{\quad \kw{if} $v=1$ \kw{then continue}}
+\step{\quad $u\gets x_{b+e}$}
+\step{\quad \kw{for} $\ell=1$ \kw{to} $r+(v-1)s$ \kw{do}}
+\step{\qquad \kw{if} $\ell>1$ \kw{then} $u\gets\max(u,x_{b+e+\ell-1})$}
+\step{\qquad \kw{if} $\ell=r+js$, $1\le j<\min(q,v)$ \kw{then} $W_j\gets u$}
+\step{\quad \kw{if} $v=G$ \kw{then} $y_{a+q}\gets u$}
+\step{\quad \kw{for} $j=1$ \kw{to} $\min(q,v)-1$ \kw{do}}
+\step{\qquad $y_{a+j}\gets\max(Z_j,W_j)$}
+\step{\kw{return} $y$}
+\finish
+\end{figure}
+\subsection{Storage and finite signals}
+Algorithm~\ref{alg:base} gives a finite-input transcription of Algorithm 3.1 of~\cite{thesis}. The loops use inclusive last indices and an empty range executes zero times. Tests of the form $t=js$ mean that $t$ is a multiple of $s$ with quotient in the indicated range. In an implementation the same condition can be realized by scanning blocks of $s$ samples. The two arrays of saved maxima occupy
+\begin{equation}\label{eq:mem}
+ M_{\base}=2(q-1)
+\end{equation}
+sample locations per full group. This is the storage convention of the thesis. It excludes the output, scalar loop variables and running accumulators. It is a count for the stated schedule, not a lower bound on storage.
+
+Two boundary conventions are useful. The original treatment~\cite[Sec.~3.1]{thesis} extends the line so that an integral number $P$ of complete groups ends exactly at the right edge. The last of $PG$ windows starts at $(PG-1)s$. Hence the extended length and the least such group count with $L_P\ge L$ are
+\begin{equation}\label{eq:pad}
+ L_P=PGs+n-s,\qquad P=\ceil{\frac{L-n+s}{Gs}}.
+\end{equation}
+The extension has length $L_P-L$ and produces $PG$ outputs. For valid filtering one retains only the first $m$. For instance $L=28$, $n=15$, $s=4$ gives $m=4$ but $P=2$. The last input sample lies beyond the final valid window. Insisting on an exact padded endpoint would produce an entire superfluous group in this example.
+
+The CUDA implementation instead limits writes and stops the forward scan at the last valid endpoint. For $v$ remaining outputs its required prefix length is $r+(v-1)s$. The rightmost exclusive index is therefore $e+r+(v-1)s=n+(v-1)s$. Every requested window still has both operands in~\eqref{eq:merge}. With $v=1$, the backward scan alone suffices. This boundary handling implements valid pooling without changing the full-group recurrence.
+
+\subsection{GenSMax+ and the shared intersection}
+The two scans visit $[e,n)$ in opposite directions. When $r>0$ their common contribution can be computed once,
+\begin{equation}\label{eq:core}
+ c=\mx(e,n).
+\end{equation}
+All requested windows contain this interval. Begin a left scan at $\tilde z_e=c$ and a right scan at $\tilde w_1=c$. Here the shared maximum acts as the first element of a compressed prefix. The updates are
+\begin{align}
+ \tilde z_t&=\max(x_t,\tilde z_{t+1}), &&t=e-1,\ldots,0,\label{eq:pl}\\
+ \tilde w_{k+1}&=\max(\tilde w_k,x_{n+k-1}), &&1\le k\le e.\label{eq:pr}
+\end{align}
+The prefix subscript for output $j$ changes from $r+js$ to $1+js$. The first $r$ inputs now occupy a single logical position. This distinction matters whenever $r>1$.
+
+\begin{figure}[!t]
+\small
+\algtitle{GenSMax+, shared extreme scans}\label{alg:plus}
+\noindent\textbf{Input} $x[0:L)$, $1\le s\le n\le L$. \textbf{Output} $y[0:m)$.
+\step{$(q,r)\gets\operatorname{divmod}(n,s)$, $G\gets q+1$, $e\gets qs$}
+\step{\kw{if} $r=0$ \kw{then return} GenSMax$(x,n,s)$}
+\step{$m\gets 1+\floor{(L-n)/s}$}
+\step{\kw{for} $a=0,G,2G,\ldots <m$ \kw{do}}
+\step{\quad $b\gets as$, $v\gets\min(G,m-a)$}
+\step{\quad $c\gets x_{b+e}$}
+\step{\quad \kw{for} $t=e+1$ \kw{to} $n-1$ \kw{do} $c\gets\max(c,x_{b+t})$}
+\step{\quad $u\gets c$}
+\step{\quad \kw{for} $t=e-1$ \kw{down to} $0$ \kw{do}}
+\step{\qquad $u\gets\max(u,x_{b+t})$}
+\step{\qquad \kw{if} $t=js$ for $1\le j<\min(q,v)$ \kw{then} $Z_j\gets u$}
+\step{\quad $y_a\gets u$, $u\gets c$}
+\step{\quad \kw{for} $k=1$ \kw{to} $(v-1)s$ \kw{do}}
+\step{\qquad $u\gets\max(u,x_{b+n+k-1})$}
+\step{\qquad \kw{if} $k=js$ for $1\le j<q$ \kw{then} $W_j\gets u$}
+\step{\quad \kw{if} $v=G$ \kw{then} $y_{a+q}\gets u$}
+\step{\quad \kw{for} $j=1$ \kw{to} $\min(q,v)-1$ \kw{do}}
+\step{\qquad $y_{a+j}\gets\max(Z_j,W_j)$}
+\step{\kw{return} $y$}
+\finish
+\end{figure}
+\begin{theorem}\label{th:plus}
+For $r>0$, replacing $z_{js}$ by $\tilde z_{js}$ and $w_{r+js}$ by $\tilde w_{1+js}$ preserves all interior outputs of GenSMax. The extreme outputs are $\tilde z_0$ and $\tilde w_{1+e}$.
+\end{theorem}
+\begin{IEEEproof}
+The shared initializer is both $z_e$ and $w_r$. The left update agrees with~\eqref{eq:left} from $e$ downwards. On the right, induction gives $\tilde w_{1+k}=\mx(e,n+k)=w_{r+k}$ for $0\le k\le e$. Thus all values used in Theorem~\ref{th:base} agree. Stopping after the last requested prefix preserves the same identities.
+\end{IEEEproof}
+Algorithm~\ref{alg:plus} makes the fallback explicit. For $r=0$ the common interval is empty, so one cannot initialize the two scans from an input maximum on that interval. The benchmark records the base method only in this case. With $r=1$, both initializers refer to the same input sample and neither needs a comparison. Under the storage convention of~\eqref{eq:mem}, retaining $c$ gives $M_{\plus}=2(q-1)+1$.
+
+\section{Comparison complexity}\label{sec:cost}
+\subsection{Full-group counts}
+A comparison is one binary maximum, irrespective of whether the operands coincide. We exclude index arithmetic, loads, stores, loop control and floating-point exception handling. Denote the count for one complete group by $K$ and the average per output in that group by $C_1=K/G$.
+\begin{theorem}\label{th:counts}
+For every complete group,
+\begin{align}
+ K_{\base}&=2(n-1)+q-1,\label{eq:kb}\\
+ K_{\plus}&=(r-1)+2(n-r)+q-1,\quad r>0.\label{eq:kp}
+\end{align}
+Consequently the saving from sharing the intersection is exactly $r-1$ comparisons.
+\end{theorem}
+\begin{IEEEproof}
+The first procedure uses two reductions of length $n$. Each starts with a sample and compares the remaining $n-1$ values. The second procedure reduces $r$ elements once. Each extension then incorporates $n-r$ fresh samples into an existing maximum. Both procedures merge the same $q-1$ interior pairs. Subtraction yields the claim.
+\end{IEEEproof}
+For $n=15$ and $s=4$, the scans in~\eqref{eq:example} cost $14+14$ comparisons and the two merges cost two. GenSMax+ reduces three samples at cost two, extends each side by twelve, and performs the same two merges. Table~\ref{tab:example} separates these contributions.
+\begin{table}[!t]
+\caption{Four 1-D outputs for $n=15$, $s=4$}\label{tab:example}
+\centering\footnotesize
+\begin{tabular}{lrrrr}\toprule
+Method&Scans&Merges&Total&Mean\\\midrule
+Direct&$4(14)$&0&56&14.0\\
+GenSMax&$2(14)$&2&30&7.5\\
+GenSMax+&$2+2(12)$&2&28&7.0\\\bottomrule
+\end{tabular}
+\end{table}
+\subsection{Dependence on window and stride}
+Dividing~\eqref{eq:kb} and~\eqref{eq:kp} by $G$ gives the thesis expressions
+\begin{align}
+ C_{\base}&=1+\frac{2(n-2)}{q+1}
+ =1+\frac{2s(n-2)}{n-r+s},\label{eq:cb}\\
+ C_{\plus}&=1+\frac{s(2n-r-3)}{n-r+s},\quad r>0.\label{eq:cp}
+\end{align}
+For $n\ge2$, the numerator $2(n-2)$ is nonnegative and $1\le q\le n$. Substitution at the two endpoints gives
+\begin{equation}\label{eq:bounds}
+ \frac{3(n-1)}{n+1}\le C_{\base}\le n-1.
+\end{equation}
+At $n=1$ both sides and the actual cost are zero. At $s=1$ we recover~\eqref{eq:cbb}. Whenever $q=1$ the group contains only its extreme outputs, and the base cost equals the direct cost. GenSMax+ can still save comparisons if these two windows share at least two samples.
+
+\begin{corollary}
+At fixed $s$, $\lim_{n\to\infty}C_{\base}(n,s)=2s+1$. The same limit holds for $C_{\plus}$ along the subsequence where $r>0$, if $s>1$.
+\end{corollary}
+\begin{IEEEproof}
+The remainder is bounded by $s-1$. Divide the numerators and denominators in~\eqref{eq:cb} and~\eqref{eq:cp} by $n$ and take limits.
+\end{IEEEproof}
+The limit concerns the cost per requested output in complete groups. It does not hold uniformly when stride grows with the window. At $s=n$, for example, the cost grows linearly with $n$. Also, a fixed signal cannot supply a complete group once $n+qs>L$.
+
+\begin{figure}[!t]
+\centering\resizebox{.98\columnwidth}{!}{\input{cost}}
+\caption{GenSMax comparison cost from~\eqref{eq:cb}. Within an interval of fixed quotient $q$, the cost rises with $n$. At the next multiple of the stride, an additional output joins each group.}\label{fig:cost}
+\end{figure}
+\subsection{Where the comparison count falls}
+Figure~\ref{fig:cost} shows a sequence of short rising segments. As long as the quotient stays fixed, increasing $n$ by one adds one comparison to each scan and leaves the number of outputs unchanged. Thus $C_{\base}$ increases by $2/(q+1)$.
+
+At $n=ks$, $k\ge2$, the group gains an output. Substituting the two adjacent quotients $k-1$ and $k$ into~\eqref{eq:cb} gives
+\begin{align}
+ C_{\base}(ks,s)-C_{\base}(ks-1,s)
+ &=\frac{2(ks-2)}{k+1}-\frac{2(ks-3)}{k}\notag\\
+ &=\frac{2[3-k(s-1)]}{k(k+1)}.\label{eq:jump}
+\end{align}
+The cost falls exactly when $k(s-1)>3$, stays constant at equality and rises otherwise. For fixed $s>1$ the size of a drop is asymptotic to $2(s-1)/k$. This explains why the oscillations diminish as the window grows. Unit stride is exceptional. Every step changes the quotient, but the increment is always positive,
+\[
+ C_{\base}(n+1,1)-C_{\base}(n,1)=\frac{6}{(n+1)(n+2)}.
+\]
+
+\subsection{Interpreting a comparison ratio}
+For the direct method, the cost of $G$ windows is $G(n-1)$. Dividing by $K_{\base}$ gives the factor by which grouping reduces comparison work when $n>1$. For the example in Table~\ref{tab:example}, these factors are $56/30$ and $56/28$ for the two variants. They are independent of the processor. They would predict time ratios only if comparisons dominated and every comparison had a common effective cost. The analysis below keeps that assumption explicit.
+
+\subsection{A sharp bound on relative savings}
+For $r>0$ let $\eta$ be the fraction of comparisons saved in a complete group. By Theorem~\ref{th:counts},
+\begin{equation}\label{eq:eta}
+ \eta=\frac{K_{\base}-K_{\plus}}{K_{\base}}
+     =\frac{r-1}{2qs+2r+q-3}.
+\end{equation}
+\begin{theorem}
+For $r>0$, the relative saving satisfies $0\le\eta<1/4$. The bound is sharp.
+\end{theorem}
+\begin{IEEEproof}
+At fixed $s,r$, increasing $q$ only increases the denominator of~\eqref{eq:eta}. The largest saving therefore occurs at $q=1$, where
+\begin{equation}
+ \eta(1,s,r)=\frac12\left(1-\frac{s}{s+r-1}\right).
+\end{equation}
+This increases with $r$. Taking $r=s-1$ gives the family $n=2s-1$ and the largest saving for each stride,
+\begin{equation}
+ \eta_{\max}(s)=\frac{s-2}{4s-4}=\frac14-\frac{1}{4(s-1)}.
+\end{equation}
+Every finite stride gives a value strictly below $1/4$, yet
+$\lim_{s\to\infty}\eta_{\max}(s)=1/4$.
+\end{IEEEproof}
+For any fixed $q$, the denominator in~\eqref{eq:eta} is twice the numerator plus $2qs+q-1>0$. Again $r=s-1$ gives the largest saving. Thus
+\begin{align}
+ \eta_{\max}(q,s)&=\frac{s-2}{2(q+1)s+q-5},\\
+ \lim_{s\to\infty}\eta_{\max}(q,s)&=\frac{1}{2(q+1)}.
+\end{align}
+The latter is a strict upper bound at finite $s$, since the denominator exceeds $2(q+1)(s-2)$ by $5q-1$.
+\begin{table}[!t]\centering\footnotesize
+\caption{Limiting savings for the five quotients tested}\label{tab:bounds}
+\begin{tabular}{lrrrrr}\toprule
+Quotient $q$ &1&2&3&5&7\\
+Outputs $G$ &2&3&4&6&8\\\midrule
+Saving (\%) &25.00&16.67&12.50&8.33&6.25\\\bottomrule
+\end{tabular}
+\end{table}
+The two algorithms benefit from different regimes. Substantial overlap lets GenSMax reuse work across many outputs relative to direct filtering. GenSMax+ gains most over GenSMax when the group is small and the shared core is large relative to the scan lengths. At $(n,s)=(39,5)$, for instance, the saving is only $3/82$, or $3.66\%$, corresponding to a comparison ratio of $82/79\approx1.038$. Even the limiting saving of 25\% gives a ratio of only $4/3$ under a proportional cost model. This does not bound elapsed-time speedup.
+
+\section{Two-dimensional filtering}
+\subsection{A separable maximum}
+For an input plane $X$ of height $h$ and width $w$, let $h'$ and $w'$ denote the corresponding output lengths in~\eqref{eq:filter}. One square pooling window gives
+\begin{equation}\label{eq:sep}
+ Y_{ij}=\max_{0\le v<n}\left(\max_{0\le u<n}
+ X_{is+u,js+v}\right).
+\end{equation}
+The inner maximum filters each column. Its $h'\times w$ intermediate is filtered horizontally to yield $Y$. Reversing the passes preserves every maximum, although intermediate sizes can differ on rectangular planes.
+
+\subsection{Two-dimensional comparison cost}
+Assume complete groups along each axis and a common cost $C_1$ per one-dimensional output. The vertical pass produces $wh'$ values and the horizontal pass produces $h'w'$. Dividing their total comparison count by $h'w'$ gives
+\begin{equation}\label{eq:c2}
+ C_2=\left(1+\frac{w}{w'}\right)C_1.
+\end{equation}
+Since $w'=1+\floor{(w-n)/s}$, for fixed $n,s$ the ratio $w'/w$ tends to $1/s$. Along compatible widths,
+\begin{equation}
+ \lim_{w\to\infty}C_2=(1+s)C_1.
+\end{equation}
+The familiar factor of two between one- and two-dimensional costs applies in the dense limit. For strided output the first pass generates more intermediate elements per final value.
+
+If a binary maximum takes time $T_b$ and other costs are neglected, the serial time per final output is $\overline T_{\rm ser}=C_2T_b$. This model accounts for the two passes even when comparing against a direct two-dimensional reduction, which costs $n^2-1$ comparisons per output. It also identifies a limitation of separation. At $s=n$ and exact tiling, $(1+n)(n-1)=n^2-1$. The two passes save no comparisons but materialize an intermediate.
+
+\section{Group-level parallelism}
+\subsection{Scheduling groups within a line}
+Assume complete groups on both axes, $u$ identical workers and a barrier between passes. Each worker reduces a group serially in $K$ binary maxima. No partial maximum crosses a group boundary. Neighboring tasks may read the same samples, but the output intervals are disjoint. The numbers of tasks in the two passes on one plane are
+\begin{equation}
+ A_1=wh'/G,\qquad A_2=h'w'/G .
+\end{equation}
+The serial work is $(A_1+A_2)K$. Dividing by $h'w'$ recovers $(1+w/w')C_1$. Each pass takes one wave per batch of up to $u$ groups, so the total ideal time and speedup are
+\begin{align}
+ T_u&=(\ceil{A_1/u}+\ceil{A_2/u})KT_b,\\
+ S_u&=\frac{A_1+A_2}{\ceil{A_1/u}+\ceil{A_2/u}}.\label{eq:speed}
+\end{align}
+Dividing $T_u$ by the output area gives the time per output,
+\begin{equation}
+ \overline T_u=\frac{KT_b}{h'w'}\left(
+ \ceil{\frac{wh'}{Gu}}+\ceil{\frac{h'w'}{Gu}}\right).
+\end{equation}
+For a square plane with side $N$ and output side $N'$,
+\begin{equation}
+ S_u(N)=\frac{N'(N+N')/G}
+ {\ceil{NN'/(Gu)}+\ceil{N'^2/(Gu)}}.
+\end{equation}
+With $u\ge\max(A_1,A_2)$, two waves suffice. In the original line schedule each worker processes all $N'/G$ groups of a line in sequence. The corresponding speedups are
+\begin{align}
+ S_\infty^{\rm groups}&=\frac{N'(N+N')}{2G},&
+ S_\infty^{\rm lines}&=\frac{N+N'}{2}.
+\end{align}
+The gain in available parallelism equals the groups per line,
+\begin{equation}
+ \frac{S_\infty^{\rm groups}}{S_\infty^{\rm lines}}=\frac{N'}G.
+\end{equation} At $N=59$, $n=15$ and $s=4$, the output side is 12. Three groups per line raise the first pass from 59 to 177 independent tasks and the second from 12 to 36.
+
+\begin{figure}[!t]\centering
+\resizebox{.96\columnwidth}{!}{\input{parallel}}
+\caption{Ideal parallelism on complete groups, $n=15$, $s=4$, $N=16k+11$ for $1\le k\le64$. Group scheduling (solid) and line scheduling (dashed) use the same serial baseline. The vertical scale is logarithmic.}\label{fig:parallel}
+\end{figure}
+Along compatible sizes at fixed $n,s$, $N'\sim N/s$. Thus
+\begin{equation}
+ S_\infty^{\rm groups}\sim\frac{1+s}{2s^2G}N^2,\quad
+ S_\infty^{\rm lines}\sim\frac{1+s}{2s}N.
+\end{equation}
+Figure~\ref{fig:parallel} illustrates the additional parallelism. For fixed finite $u$, both schedules satisfy $\lim_{N\to\infty}S_u(N)=u$. The model assumes equal complete tasks. Incomplete groups can differ in cost, and a GPU schedules warps and blocks with limited bandwidth. These expressions quantify available parallelism relative to serial execution of the same algorithm. They do not predict a library timing ratio.
+
+\subsection{Work and span}
+Count only binary maxima and take $n>1$. The work $\mathcal W$ counts all operations. The span $\mathcal D$ counts the operations on the longest dependency path of the specified schedule. With serial scans inside each task and a global barrier between passes, a critical path crosses one complete group in each pass. Thus
+\begin{align}
+ \mathcal W&=(A_1+A_2)K,\qquad \mathcal D=2K,\\
+ \frac{\mathcal W}{\mathcal D}&=\frac{A_1+A_2}{2}=S_\infty^{\rm groups}.
+\end{align}
+For fixed $n,s$, grouping removes serial dependencies between tasks without increasing the order of the work.
+\begin{table}[!t]\centering\footnotesize
+\caption{Ideal schedules for square planes at fixed $n,s$}
+\begin{tabular}{lccc}\toprule
+Schedule&Work&Span&Parallelism\\\midrule
+Serial&$\Theta(N^2)$&$\Theta(N^2)$&$\Theta(1)$\\
+Lines&$\Theta(N^2)$&$\Theta(N)$&$\Theta(N)$\\
+Groups&$\Theta(N^2)$&$\Theta(1)$&$\Theta(N^2)$\\\bottomrule
+\end{tabular}
+\end{table}
+\subsection{CUDA mapping}
+The CUDA implementation assigns one column and one group of vertical outputs to a thread. With $B$ batches and $C$ channels, the input has contiguous dimensions $(B,C,h,w)$. The first pass filters vertically and writes the transpose of its result. The second applies the same kernel to this transposed plane and transposes again. Figure~\ref{fig:tile} shows why no separate transpose kernel is needed.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[x=.48cm,y=.48cm,font=\footnotesize]
+\foreach \a/\nx/\ny/\txt in {0/5/4/$h\times w$,7/3/5/$w\times h'$,12/4/3/$h'\times w'$}{
+\draw[step=.48cm,black!45,thin] (\a,0) grid (\a+\nx,\ny);
+\draw (\a,0) rectangle (\a+\nx,\ny);
+\node[below] at (\a+\nx/2,-.18){\txt};}
+\fill[blueblack!24] (.05,.05) rectangle (.95,3.95);
+\fill[blueblack!24] (7.05,4.05) rectangle (9.95,4.95);
+\draw[->,thick] (5.2,2)--(6.8,2);
+\draw[->,thick] (10.2,2)--(11.8,2);
+\node at (2.5,5.9){Input};
+\node at (8.5,5.9){Workspace};
+\node at (14,5.9){Output};
+\end{tikzpicture}
+\caption{Two passes on one plane, with schematic dimensions. The highlighted input column becomes a row of vertical maxima. A second vertical reduction and transpose restore the original orientation.}\label{fig:tile}
+\end{figure}
+A block has $32\times8$ threads. Adjacent horizontal thread indices read adjacent columns at the same depth. Each of the eight thread rows handles a distinct group, producing up to $8G$ output rows across the tile. Each thread writes its $G$ or fewer values into shared memory. After one block barrier, threads read in transposed order. The allocation has $8G$ rows and a pitch of 33 floats for the 32 data columns. Threads outside the valid input still participate in the barrier. Stores are guarded at both spatial boundaries.
+
+The temporary global tensor contains $BCwh'$ floats and therefore occupies $4BCwh'$ bytes. For $(2,16,224,224)$, $n=15$ and $s=2$, the output height is 105 and the intermediate occupies 3,010,560 bytes. Its write and subsequent read occur inside the timed region. By contrast, the private sample counts in~\eqref{eq:mem} do not include this tensor. They should not be interpreted as measured register counts.
+
+The kernel specializes $G$ at compilation and interleaves the two scans within a thread. The reference implementation accepts $1\le q\le8$, $BC\le65\,535$ and contiguous FP32 inputs. It uses square windows, unit dilation and valid boundaries. These engineering restrictions are narrower than the mathematical domain. In particular, the fixed-stride asymptote in Section~\ref{sec:cost} cannot be tested for arbitrarily large $n$ with this kernel.
+
+\section{Experimental method}
+\subsection{Correctness checks}
+Direct window maxima agreed with the two CPU routines on 110,000 output groups, including incomplete groups. On the 20,000 complete groups, instrumented counts also agreed with~\eqref{eq:kb} and~\eqref{eq:kp}. The CUDA routines matched a NumPy reference on 140 FP32 tensors, including negative inputs, incomplete tiles, infinities and NaNs. We accepted matching NaNs and checked values only.
+
+\subsection{Serial cost and matched variant study}
+How closely does the comparison count predict the way execution time varies with window length and stride? We test serial GenSMax on a single random array of $L=100\,000$ unsigned bytes for all 440 pairs $1\le s\le5$, $s\le n\le90$. To match the complete groups assumed in $C_1$, we use the first
+\[
+m=G\floor{\frac{\floor{(L-n)/s}+1}{G}}
+\]
+valid outputs. This leaves out at most $G-1$ outputs and removes boundary checks from the scans.
+
+Each iteration extends both scans by one sample and stores both running maxima. The merge then reads the partial maxima it needs. Storing every scan length keeps the same inner loop for all strides. It also incurs memory traffic that the comparison model omits.
+
+We compile with GCC 15.2.0 and \texttt{-O3 -march=native} on an AMD Ryzen 5 3400G. A single thread pinned to logical processor zero visits increasing strides and, within each stride, increasing lengths. Ten warm-up calls precede 1,000 consecutive calls per pair. Fenced RDTSC reads bracket each call. We divide the counter difference by $m$. Direct maxima verify the outputs before and after each block of measurements.
+
+The median describes a typical call. We also report the fifth percentile to examine how the curve changes among faster calls. We chose this second summary after inspecting the distributions. Both use all 1,000 intervals, including interruptions. The archive also reports means and quartiles.
+
+A separate paired study crosses $q\in\{1,2,3,5,7\}$, $s\in\{10,20,50\}$ and $r\in\{1,s/2,s-1\}$. These 45 cases include controls, intermediate savings and the largest savings for each quotient and stride. The CPU uses $G\floor{32768/G}$ outputs, byte inputs and integer accumulators. After two warm-up batches a steady clock measures 12 batches of four calls per method and run. The GPU uses four FP32 planes in a single batch, each with output side $m=G\floor{1024/(Gs)}$ and input side $n+(m-1)s$. Thus both axes have complete groups and the full-group saving applies to the entire operation.
+
+The paired study uses two shuffled runs with seeds 2027 and 9041. The two methods alternate first position each repetition. On GPU we collect 12 samples per method and run, each timing 16 graph replays after three warm-up replays, with NumPy checks before and after. For the paired study we report the smaller of the two run-wise savings $1-T_{\plus}/T_{\base}$, using within-run medians. Positive values require a win in both runs. The CPU and GPU experiments use different data types and dimensions. Only within-device ratios are compared.
+
+\subsection{Reference implementations}
+The GPU measurements use an NVIDIA GeForce RTX 2060 on Windows, CUDA 12.6, cuDNN 9.5.1 and PyTorch 2.6.0+cu126. CUDA kernels were compiled using NVRTC. The first reference calls \texttt{cudnnPoolingForward} directly with maximum pooling and NaN propagation. The second calls the functional \texttt{max\_pool2d} interface of PyTorch. Both use the same input layout and return values without requesting indices. The two interfaces need not do identical internal work. We do not assume that either uses a particular comparison algorithm.
+
+\subsection{Design and timing}
+The separate library study crosses four tensor shapes with 16 window/stride pairs. An additional 24 cases vary batch, channel count or spatial side individually around $(2,16,224,224)$. At each of six additional shapes we evaluate $(n,s)$ equal to $(2,2)$, $(7,1)$, $(15,2)$ and $(39,5)$. These additions allow one dimension to vary while the others remain fixed. They also give these four pairs more weight in aggregate results.
+
+Each run uses a fresh ordering of configurations and a common normally distributed input for all methods at a given shape. The order and data seeds are $(2027,2027)$ for A and $(8329,9041)$ for B. Inputs, outputs and workspace remain on the device. Four warm-up calls precede capture of each operation in a CUDA graph. A replay and synchronization follow capture. NumPy comparisons before and after the timed rounds check the output values.
+
+The archived experiment includes an exploratory implementation as a timing control. It enters the rotation but never enters the reported GenSMax, GenSMax+ or library times. With that control, there are four methods when $r=0$ and five otherwise. In each of three rounds, the method order is shuffled and rotated through every position. Each recorded sample follows three warm-up replays and measures 16 consecutive replays using CUDA events. Dividing elapsed time by 16 gives the time per tensor. Each method thus supplies 12 or 15 observations per run and case. The archive contains 11,472 observations including the control.
+
+The timed path includes both passes and their intermediate memory traffic. It excludes compilation, graph construction, initial buffer allocations and host transfers. GPU clocks were not fixed. Graph replay characterizes repeated resident execution. An isolated Python call that creates a workspace and transfers data can have a different latency.
+
+\subsection{Reported quantities}
+We report direct speedups against each library. To summarize the two runs in one table cell, we also use the smallest of the four speedups. Let $B_i$, $D_i$ and $P_i$ be the median times of GenSMax, direct cuDNN and PyTorch, respectively, for one configuration in run $i$. The direct speedups are $D_i/B_i$ and $P_i/B_i$. Their minimum across runs is
+\begin{equation}\label{eq:R}
+ R=\min_{i\in\{\mathrm{A},\mathrm{B}\}}
+ \frac{\min(D_i,P_i)}{B_i}.
+\end{equation}
+Thus $R>1$ means that the same algorithm beats each library in each run, even if the faster reference changes. Reducing time by at least 10\% requires $R\ge1/0.9$, rather than $R\ge1.1$. The threshold serves as a descriptive margin. It is not a statistical significance test. The 16 replays in one observation do not constitute 16 independent measurements.
+
+
+\section{Results}
+\subsection{Serial cost and elapsed time}
+\begin{figure*}[!t]\centering
+\input{scan_key}\par\smallskip
+\resizebox{.326\textwidth}{!}{\input{fig5_cost}}\hfill
+\resizebox{.326\textwidth}{!}{\input{fig5_median}}\hfill
+\resizebox{.326\textwidth}{!}{\input{fig5_p05}}
+\caption{Serial GenSMax on complete groups. Panel (a) gives the exact comparison count. Panels (b) and (c) summarize the same 1,000 calls per point in TSC ticks per output on a common scale. Lines join consecutive window lengths without smoothing.}\label{fig:serial}
+\end{figure*}
+At stride five, increasing $n$ from 14 to 15 raises the group count from 27 to 30 comparisons but spreads the work over four outputs instead of three. The cost falls from 9 to 7.5 comparisons per output. The measured median falls from 49.18 to 40.42 ticks (Fig.~\ref{fig:serial}).
+
+To test whether the timing curves follow these oscillations, we compared the signs of successive changes at each stride. Of 435 steps, the count rises at 325, falls at 109 and stays constant once. The median follows 288 rises and 104 falls. The fifth percentile follows 310 rises and 108 falls. These descriptive counts measure agreement in direction only. We omit the flat step and count a timing tie as a miss.
+
+At unit stride the count rises monotonically, yet the median falls from 11.19 to 8.86 ticks between $n=16$ and $17$. Inspection of the generated instructions showed that the merge processes interior maxima in blocks of 16 or eight bytes. At $n=17$ there are exactly 16 interior maxima. In a separate build with automatic vectorization disabled, the median decrease at this step shrank from $20.8\%$ to $0.2\%$. Other departures remained. The arithmetic count alone cannot predict the cost of the instructions used to combine partial maxima.
+
+\subsection{Relative savings on complete groups}
+\begin{figure*}[!t]\centering
+\begin{tikzpicture}[font=\small]
+\definecolor{model}{HTML}{BC4815}\definecolor{obs}{HTML}{144F7D}
+\draw[model,thick] (0,0)--(.65,0) node[right,black]{Comparisons saved};
+\fill[obs] (4.9,0) circle (1.65pt) node[right,black]{Time saved (lower of two runs)};
+\end{tikzpicture}\par\smallskip
+\resizebox{.47\textwidth}{!}{\input{paired_cpu}}\hfill
+\resizebox{.47\textwidth}{!}{\input{paired_gpu}}
+\caption{GenSMax+ relative to GenSMax. Each position represents the same $(n,s)$ pair in both panels. The first 15 pairs save no comparisons. The remaining 30 are ordered by increasing arithmetic saving. A point above zero means that GenSMax+ was faster in both runs. The line would predict the time saving if time were proportional to the comparison count.}\label{fig:paired}
+\end{figure*}
+Figure~\ref{fig:paired} shows why fewer comparisons do not guarantee a shorter execution time. Of the 30 pairs for which $\eta>0$, GenSMax+ reduced time in both runs for 26 on CPU and 11 on GPU. Median conservative savings across these 30 pairs were $9.04\%$ and $-0.91\%$, respectively. Thirteen CPU cases and no GPU case in this subset reached a 10\% reduction in both runs. The 15 controls yielded ten repeated CPU wins and seven GPU wins despite equal counts. Scatter among the controls in Fig.~\ref{fig:paired} cautions against attributing every timing difference to saved comparisons.
+
+\begin{table}[!t]\centering\footnotesize
+\caption{Savings in percent for the $q=1$, $r=s-1$ family}\label{tab:family}
+\begin{tabular}{rrrrr}\toprule
+$n$&$s$&Comparisons&Serial CPU&GPU\\\midrule
+19&10&22.22&17.78&$-9.78$\\
+39&20&23.68&15.31&$-0.04$\\
+99&50&24.49&25.52&4.23\\\bottomrule
+\end{tabular}
+\end{table}
+Table~\ref{tab:family} isolates the family approaching the upper bound. At $(99,50)$ the measured CPU reduction slightly exceeds 25\%. This is consistent with the theorem because it bounds binary maxima, not wall-clock time. In the GPU experiment the output side decreases as stride grows. The same full-group comparison ratio therefore occurs under very different levels of device utilization.
+
+\subsection{Variant behavior in the library sweep}
+The instrumented routines reproduced the full-group counts in~\eqref{eq:kb} and~\eqref{eq:kp} in all tested cases. Do the savings translate into a corresponding change in latency? Comparing the two variants keeps the two-pass schedule fixed. It also avoids guessing the comparison algorithm behind a library interface.
+
+For each of the 56 cases with $r>0$, we compare the full-group ratio $K_{\base}/K_{\plus}$ with the smaller of the two measured median ratios $B_i/B_i^+$, where $B_i^+$ denotes GenSMax+ time. A value above one favors the shared reduction. The two ratios would agree under a common time per maximum with complete groups and negligible overhead. The actual tensors can end in partial groups. The kernels must also move data and manage the scans.
+\begin{figure}[!t]
+\centering\resizebox{.92\columnwidth}{!}{\input{variants}}
+\caption{Comparison model and GPU observation. Short horizontal bars give $K_{\base}/K_{\plus}$. Each dot gives the smaller base-to-Plus time ratio across the two runs for one shape. Dots are spread horizontally within a pair for legibility. The dashed line marks parity.}\label{fig:variants}
+\end{figure}
+\begin{table}[!t]
+\caption{GenSMax+ versus GenSMax by remainder}\label{tab:rem}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrrr}\toprule
+$r$&Saved/group&Cases&Plus faster&Base faster&Other\\\midrule
+1&0&38&14&9&15\\
+4&3&14&5&5&4\\
+9&8&4&1&3&0\\\midrule
+& &56&20&17&19\\\bottomrule
+\end{tabular}
+\par\smallskip\footnotesize Faster means lower median in both runs. Other includes reversals or ties.
+\end{table}
+Figure~\ref{fig:variants} and Table~\ref{tab:rem} show two departures from a comparison-only model. First, at $r=1$ no comparison is saved, yet either implementation can win repeatedly. Second, among the 18 cases with a positive saving, GenSMax+ wins both runs in six. For $n=39,s=10$, the count falls from 78 to 70. The implied ratio is $1.114$, but only one of four shapes favors GenSMax+ in both runs. On $(2,16,224,224)$ the two observed ratios were $1.033$ and $1.025$.
+
+The reverse discrepancy also occurs. At $n=19,s=5$ the full-group counts are 38 and 35, a ratio of $1.086$. For $(1,8,512,512)$ the observed times fell from 116.16 to 104.06~\us{} in A and from 109.59 to 97.13~\us{} in B. This was the only case where GenSMax+ reduced time by at least 10\% against GenSMax in both runs. A shorter comparison sequence alone does not determine which kernel finishes first.
+
+\subsection{Comparison with library implementations}
+GenSMax beat direct cuDNN in 49 cases and PyTorch in 61 cases in both runs. For example, on $(2,32,224,224)$ with $n=39$ and $s=5$, the smaller speedups across runs were $5.24\times$ against cuDNN and $6.40\times$ against PyTorch. The grid reports the smaller of these two values. GenSMax beat both in 55 cases in run A and 54 in run B. Their intersection contained 47 cases. Of these, 37 also met the 10\% time-reduction criterion. In eight configurations both libraries were faster than GenSMax in both runs. The remaining cases include mixed outcomes across libraries or runs.
+\begin{table}[!t]
+\caption{Conservative factor $R$ for the four main shapes and number meeting the 10\% criterion over all shapes}\label{tab:grid}
+\centering\footnotesize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{rr rrrr r}\toprule
+$n$&$s$&$S_1$&$S_2$&$S_3$&$S_4$&All\\\midrule
+\input grid.tex
+\bottomrule\end{tabular}
+\par\smallskip
+\begin{tabular}{ll}
+$S_1=(8,64,56,56)$&$S_2=(4,32,112,112)$\\
+$S_3=(2,16,224,224)$&$S_4=(1,8,512,512)$
+\end{tabular}
+\par\smallskip\footnotesize Bold entries meet $R\ge1/0.9$ before rounding. The last column includes six additional shapes for each of four selected pairs.
+\end{table}
+Table~\ref{tab:grid} keeps the base method fixed. Selecting the faster of GenSMax and GenSMax+ separately for every case and run would increase the 10\% count from 37 to 39. Such a retrospective selection uses the measured times themselves. It cannot be attributed to a deployed implementation without a selection rule evaluated on separate data.
+
+The unit-stride rows illustrate how increasing the window changes the comparison with library code. At $n=3$, $R$ is below one for every main shape. At $n=5$ all four meet the 10\% criterion, and at $n=7$ each exceeds a factor of two. The step from $n=3$ to $n=7$ raises direct square-window work from 8 to 48 comparisons. The complete-group, large-plane estimate for GenSMax changes from $2(1.5)=3$ to $2(2.25)=4.5$. This comparison illustrates the benefit of reuse without presuming that either library performs the direct count.
+
+\subsection{Window overlap}
+\begin{figure}[!t]
+\centering\resizebox{.98\columnwidth}{!}{\input{scatter}}
+\caption{All 88 configurations. Each circle marks one conservative library-to-GenSMax ratio from~\eqref{eq:R}. Coincident observations overlap. No configuration samples the interval $3.9<n/s<5$.}\label{fig:scatter}
+\end{figure}
+Among the 42 cases with $5\le n/s\le7.8$, 34 met the 10\% criterion. Among 46 with $1\le n/s\le3.9$, three did so. This partition was identified after examining the data. As Fig.~\ref{fig:scatter} shows, the high-ratio region contains both the largest gains and several losses. The measurements do not determine a threshold at which one should change implementations.
+
+One way to see the limitation of $n/s$ is to fix it exactly. Both $(3,1)$ and $(15,5)$ have $q=3$ and $r=0$. Their groups have the same number of outputs, but one-dimensional scan lengths differ by a factor of five. The intermediate dimensions also change. Conversely, at fixed $n=15$, changing the stride from five to two brings $R$ on $S_3$ from 0.596 to 3.164.
+
+\subsection{Shape dependence at fixed window and stride}
+Table~\ref{tab:shape} reports the complete $39\times39$, stride-five slice. Rows with $B=2$, $C=16$ isolate the effect of spatial side. At side 112, cuDNN is faster in both runs. At 224, the smaller advantage over both libraries is $2.34\times$. At 320 it reaches $5.10\times$. In all three cases the one-dimensional full-group count remains 82 comparisons for eight outputs.
+\begin{table*}[!t]
+\caption{All ten shapes at $n=39$, $s=5$. Median forward time per resident tensor in microseconds. Both runs are shown.}\label{tab:shape}
+\centering\small
+\setlength{\tabcolsep}{7pt}
+\begin{tabular}{rrr rrr rrr r}\toprule
+\multicolumn{3}{c}{Input, $H=W$}&\multicolumn{3}{c}{Run A (\us)}&\multicolumn{3}{c}{Run B (\us)}&\\
+\cmidrule(lr){1-3}\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+$B$&$C$&$H$&GenSMax&cuDNN&PyTorch&GenSMax&cuDNN&PyTorch&$R$\\\midrule
+\input shape.tex
+\bottomrule\end{tabular}
+\end{table*}
+The largest repeated advantage among all 88 configurations occurs at $(2,32,224,224)$ for this pair. The smaller run-specific factors are $5.24\times$ against cuDNN and $6.40\times$ against PyTorch. These are maxima selected from the sweep. The contrasting $(8,64,56,56)$ case illustrates the risk of reporting the best shape alone. There the output side is only four. Each line supplies half of one eight-output group. GenSMax remains faster than PyTorch but loses to cuDNN in both runs.
+
+A different source of variation appears for nonoverlapping $2\times2$ windows on $S_4$. The GenSMax time changes from 103.98 to 229.91~\us{} between runs. We do not attribute this difference to a specific device mechanism without clock or profiling traces.
+
+\section{Discussion}
+\subsection{What the models explain}
+The first model makes a prediction for every complete group. The instrumented CPU counts test that prediction directly. The group model counts ideal waves of equally costly tasks. The GPU experiments compare implementations with different scheduling and memory behavior. Equation~\eqref{eq:speed} and the library ratio in~\eqref{eq:R} consequently have different baselines.
+
+The paired experiments isolate the shared reduction under a common schedule. The $r=1$ controls show that scan structure and timing variability can affect latency even when comparison counts match.
+
+\subsection{When might grouping pay off?}
+The first pass writes an intermediate proportional to the input width and the output height. At low overlap the saving in arithmetic may be too small to pay for this extra traffic. At high overlap each shared reduction can replace many repeated comparisons. A large window relative to the plane also shortens the output line, leaving fewer full groups. All three effects can coexist. The observation at side 56 is consistent with incomplete groups, but does not isolate their contribution from device occupancy or the library's implementation choices.
+
+The group length is also a design constraint. Increasing it exposes more reuse within one thread while increasing the number of saved partial maxima. The count in~\eqref{eq:mem} suggests which cases deserve register and memory profiling. Measurements of actual register allocation, memory traffic and occupancy would be needed to identify the dominant cost.
+
+\subsection{Limits of the evidence}
+The library comparison covers one GPU, one layout, one numerical format and two runs. The grid deliberately oversamples some window/stride pairs and does not estimate their frequency in deployed models. Only output values are requested. No conclusions follow about backward propagation, training accuracy, end-to-end inference or library behavior on other devices. The study also leaves open the performance of a specialized dense filter followed by subsampling. A direct comparison with such implementations would distinguish the advantage of the strided construction from the advantage of a particular CUDA mapping.
+
+\subsection{Beyond maxima: why overlap matters}
+Which properties of maximum allow the two scans to share samples? In the example of Fig.~\ref{fig:windows}, both partial reductions contain samples 12 through 14. Adding the two partial sums would count all three twice. Taking the larger of the two maxima gives exactly the requested value.
+
+Sliding-window aggregation is often formulated for associative operators~\cite{daba}. Here the two supporting intervals may overlap. Three familiar properties of maximum suffice to justify our construction:
+\begin{align*}
+ \max(a,b)&=\max(b,a),\\
+ \max(\max(a,b),c)&=\max(a,\max(b,c)),\\
+ \max(a,a)&=a.
+\end{align*}
+Commutativity and associativity allow regrouping. Idempotence removes duplicate contributions when $r>0$.
+
+\emph{Remark (Semilattice extension).} For a semilattice $(S,\vee)$, both algorithms compute the strided aggregate
+\begin{equation}
+ (F_{n,s}x)_i=\bigvee_{j=0}^{n-1}x_{is+j},\qquad x\in S^L .
+\end{equation}
+Indeed, for finite nonempty index sets $I,J$,
+\[
+ \left(\bigvee_{i\in I}x_i\right)\vee
+ \left(\bigvee_{i\in J}x_i\right)=\bigvee_{i\in I\cup J}x_i
+\]
+even when $I\cap J\ne\varnothing$. The interval decompositions and the shared initialization therefore remain valid. Counts now measure binary applications of $\vee$, whose cost may itself depend on operand size.
+
+\begin{table}[!t]\centering\footnotesize
+\caption{Potential applications of the same scan construction}
+\begin{tabular}{ll}\toprule
+Operation&Example\\\midrule
+Maximum, minimum&Flat dilation, erosion\\
+Logical OR, AND&Binary dilation, erosion\\
+Bitwise OR, AND&Flags present anywhere or everywhere\\
+Set union, intersection&Distinct or common window elements\\\bottomrule
+\end{tabular}
+\end{table}
+For example, the bitwise OR of sensor flags identifies every alert raised at least once in a window. Repeating an alert in the overlap cannot change the result. Only maximum filtering was evaluated experimentally.
+
+\section{Conclusion and future work}
+The quotient and remainder of the window length by the stride play distinct roles. The quotient determines how many requested outputs two extreme scans can cover. The remainder determines how much work they duplicate. GenSMax uses the first fact to form independent groups. GenSMax+ uses the second to save exactly $r-1$ comparisons when $r>0$.
+
+The group-parallel implementation reduced forward time by at least 10\% against both reference libraries in 37 of the 88 configurations in both runs. The results favor investigating high-overlap filters, particularly where lines contain several complete groups. In the dedicated study of complete groups with positive comparison savings, GenSMax+ improved time repeatedly in 26 of 30 CPU cases and 11 of 30 GPU cases. A practical next experiment would vary the fraction of incomplete groups while holding the window and stride fixed, then repeat the study on a second architecture. Evaluating training throughput and model accuracy remains a separate direction.
+
+\appendices
+\section{Reproducing the shape comparison}
+Table~\ref{tab:extra} completes Table~\ref{tab:grid}. For each row, only one dimension of $S_3$ is changed, treating spatial side as a single variable. For example, the input shapes $(1,16,224,224)$ and $(2,8,224,224)$ each contain 16 planes. Their different ratios at $(39,5)$ provide a useful check on how cautiously to interpret the effect of changing just one dimension. Equal input size and an equal number of groups need not imply equal ratios against a library.
+
+\begin{table}[!t]
+\caption{Additional 24 configurations. Columns specify $(n,s)$. Bold denotes $R\ge1/0.9$.}\label{tab:extra}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrr rrrr}\toprule
+$B$&$C$&$H=W$&$(2,2)$&$(7,1)$&$(15,2)$&$(39,5)$\\\midrule
+\input extra.tex
+\bottomrule\end{tabular}
+\end{table}
+
+The measurement archive contains a configuration list and an observation table for each run. Each observation uses a zero-based index into its own list. To reproduce the tables, group the times by the tuple $(B,C,H,W,n,s)$ and method within each run, then take the median. For even sample counts, use the arithmetic mean of the two central observations. Apply~\eqref{eq:R} before rounding. Averaging the two runs first can hide reversals.
+
+For instance, on $S_4$ with $(39,5)$, the cuDNN ratios are $355.456/81.536$ and $358.016/77.952$. PyTorch is slower than cuDNN in both runs, so the first ratio determines the displayed $R=4.359$. The code that regenerates the plots uses archived observations via the verified median table. The reduced benchmark distribution omits the exploratory control. Running it again changes the number of positions in the rotation and constitutes a new experiment.
+
+\clearpage
+\section{Reading the measurement archive}
+The source code, measurement archive and figure scripts are available in \href{https://github.com/doopees/gensmax/tree/v1.0.0}{GenSMax v1.0.0} at \url{https://github.com/doopees/gensmax}. The reproduction guide gives separate instructions for analyzing the archive and collecting new measurements.
+For Fig.~\ref{fig:serial}, use \texttt{full.csv.gz} under the supplementary padding study. Each record stores the window length, stride, number of outputs, repetition and TSC interval. Divide the interval by the output count before grouping by $(n,s)$. For the fifth percentile, interpolate at zero-based position $0.05(1000-1)$ in the sorted sample. The supplementary analysis script reproduces all three panels and the direction counts.
+
+For the paired experiment, use rows labeled \texttt{paired} in \texttt{serial.csv} and all rows in \texttt{paired.csv}. Each method and parameter pair has 24 observations per device.
+
+To recover the paired statistic, form one ratio within each run before taking the smaller saving. For example, at $n=99$ and $s=50$, both extreme windows contain the same 49 central samples. The full-group counts are 196 and 148. Their difference divided by 196 gives $24.49\%$. Compare this prediction to the separately timed CPU and GPU rows in Table~\ref{tab:family}. Since these rows use different units and different input dimensions, their absolute times should never be divided by one another.
+
+
+The library comparison and the paired study answer different questions. The former varies tensor shape at fixed window parameters. The latter fixes the number of planes and chooses their side to eliminate incomplete groups. Combining their timings into one population would erase that experimental distinction.
+
+\section*{Acknowledgment}
+The original algorithms, cost analysis and group parallelization proposal are due to the author~\cite{thesis}. AI tools assisted with the subsequent derivations, implementation, experimental comparisons, validation and manuscript preparation.
+
+\par\vfill\newpage
+\begin{thebibliography}{10}
+\bibitem{alex} A. Krizhevsky, I. Sutskever, and G. E. Hinton, “ImageNet classification with deep convolutional neural networks,” in \emph{Advances in Neural Information Processing Systems}, vol. 25, 2012, pp. 1097--1105.
+\bibitem{cbb} D. Coltuc, I. Brulea, and V. Buzuloiu, “A very fast algorithm for max/min filtering,” in \emph{Proc. 3rd IEEE Int. Conf. Electronics, Circuits, and Systems}, vol. 1, 1996, pp. 464--466.
+\bibitem{thesis} J. M. Conza Mondragón, “Max pooling acceleration with optimal vicinity on GPUs,” undergraduate thesis manuscript, Pontificia Universidad Católica del Perú, Lima, Peru, 2021.
+\bibitem{herk} M. van Herk, “A fast algorithm for local minimum and maximum filters on rectangular and octagonal kernels,” \emph{Pattern Recognit. Lett.}, vol. 13, no. 7, pp. 517--521, 1992.
+\bibitem{gw} J. Gil and M. Werman, “Computing 2-D min, median, and max filters,” \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol. 15, no. 5, pp. 504--507, 1993.
+\bibitem{gk} J. Y. Gil and R. Kimmel, “Efficient dilation, erosion, opening, and closing algorithms,” \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol. 24, no. 12, pp. 1606--1617, 2002.
+\bibitem{ya} H. Yuan and M. J. Atallah, “Running max/min filters using $1+o(1)$ comparisons per sample,” \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol. 33, no. 12, pp. 2544--2548, 2011, doi: \href{https://doi.org/10.1109/TPAMI.2011.183}{10.1109/TPAMI.2011.183}.
+\bibitem{bolon} D. Coltuc and P. Bolon, “Very efficient implementation of max/min filters,” in \emph{Proc. Workshop Nonlinear Signal and Image Processing}, 1999. \href{https://www.eurasip.org/Proceedings/Ext/NSIP99/Nsip99/papers/112.pdf}{Author paper}.
+\bibitem{survey} J. Verwiebe, P. M. Grulich, J. Traub, \emph{et al.}, “Survey of window types for aggregation in stream processing systems,” \emph{VLDB J.}, vol. 32, pp. 985--1011, 2023, doi: \href{https://doi.org/10.1007/s00778-022-00778-6}{10.1007/s00778-022-00778-6}.
+\bibitem{gpu} M. J. Thurley and V. Danell, “Fast morphological image processing open-source extensions for GPU processing with CUDA,” \emph{IEEE J. Sel. Topics Signal Process.}, vol. 6, 2012, doi: \href{https://doi.org/10.1109/JSTSP.2012.2204857}{10.1109/JSTSP.2012.2204857}.
+\bibitem{daba} K. Tangwongsan, M. Hirzel, and S. Schneider, “In-order sliding-window aggregation in worst-case constant time,” 2020. \href{https://arxiv.org/abs/2009.13768}{arXiv:2009.13768}.
+\end{thebibliography}
+\end{document}

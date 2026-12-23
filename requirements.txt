@@ -1,0 +1,2 @@
+numpy==2.3.5
+nvidia-cuda-nvrtc-cu12==12.6.85

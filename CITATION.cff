@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "Please cite this software as a research manuscript and software archive."
+title: "GenSMax: General-Stride Maximum Filtering for Overlapping Max Pooling"
+type: software
+authors:
+  - family-names: "Conza Mondragón"
+    given-names: "Joan Manuel"
+version: "1.0.0"
+
+repository-code: "https://github.com/doopees/gensmax"
+url: "https://github.com/doopees/gensmax/releases/tag/v1.0.0"
