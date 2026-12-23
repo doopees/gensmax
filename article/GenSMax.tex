@@ -660,7 +660,7 @@ For instance, on $S_4$ with $(39,5)$, the cuDNN ratios are $355.456/81.536$ and 
 
 \clearpage
 \section{Reading the measurement archive}
-The source code, measurement archive and figure scripts are available in \href{https://github.com/doopees/gensmax/tree/v1.0.0}{GenSMax v1.0.0} at \url{https://github.com/doopees/gensmax}. The reproduction guide gives separate instructions for analyzing the archive and collecting new measurements.
+The source code, measurement archive and figure scripts are available in \href{https://github.com/doopees/gensmax/tree/v1.0.1}{GenSMax v1.0.1} at \url{https://github.com/doopees/gensmax}. The reproduction guide gives separate instructions for analyzing the archive and collecting new measurements.
 For Fig.~\ref{fig:serial}, use \texttt{full.csv.gz} under the supplementary padding study. Each record stores the window length, stride, number of outputs, repetition and TSC interval. Divide the interval by the output count before grouping by $(n,s)$. For the fifth percentile, interpolate at zero-based position $0.05(1000-1)$ in the sorted sample. The supplementary analysis script reproduces all three panels and the direction counts.
 
 For the paired experiment, use rows labeled \texttt{paired} in \texttt{serial.csv} and all rows in \texttt{paired.csv}. Each method and parameter pair has 24 observations per device.
@@ -670,8 +670,10 @@ To recover the paired statistic, form one ratio within each run before taking th
 
 The library comparison and the paired study answer different questions. The former varies tensor shape at fixed window parameters. The latter fixes the number of planes and chooses their side to eliminate incomplete groups. Combining their timings into one population would erase that experimental distinction.
 
-\section*{Acknowledgment}
-The original algorithms, cost analysis and group parallelization proposal are due to the author~\cite{thesis}. AI tools assisted with the subsequent derivations, implementation, experimental comparisons, validation and manuscript preparation.
+\section*{Authorship and use of AI tools}
+In his 2021 undergraduate thesis~\cite{thesis}, the author developed GenSMax and GenSMax+, derived their recurrences, analyzed their comparison counts and memory requirements, and extended the algorithms to two dimensions. He also derived a speedup model for parallel execution by rows and columns, implemented and tested the algorithms on CPU and GPU, and proposed parallelizing groups within each line.
+
+AI tools assisted with subsequent theoretical refinements, the new implementations, experimental validation, comparisons with contemporary libraries and manuscript preparation.
 
 \par\vfill\newpage
 \begin{thebibliography}{10}

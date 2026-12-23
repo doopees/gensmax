@@ -1,5 +1,9 @@
 # Change notes
 
+## 1.0.1
+
+- Clarified the mathematical contributions, original implementations and proposed group parallelism in the 2021 thesis. Specified the scope of AI assistance in the follow-up work. The algorithms, data and reported results are unchanged.
+
 ## 1.0.0
 
 - Aligned the CPU and GPU panels of Figure 6 by comparison saving and included both runs in the figure data.

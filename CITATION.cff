@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: "Conza Mondragón"
     given-names: "Joan Manuel"
-version: "1.0.0"
+version: "1.0.1"
 
 repository-code: "https://github.com/doopees/gensmax"
-url: "https://github.com/doopees/gensmax/releases/tag/v1.0.0"
+url: "https://github.com/doopees/gensmax/releases/tag/v1.0.1"

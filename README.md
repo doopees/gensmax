@@ -43,12 +43,16 @@ Use contiguous CUDA FP32 NCHW tensors without gradients, square valid windows, u
 - [CUDA kernel](pool.cu) and [Python interface](gensmax.py)
 - [LaTeX source](article/GenSMax.tex) and [measurement archive](data/)
 
-The two algorithms and proposal for group parallelism come from the author's 2021 PUCP thesis. The 2026 follow-up characterizes the oscillations in comparison cost and adds a bound on relative savings, an ideal scheduling model and new implementations and experiments. AI tools assisted with the extensions, programming, validation and manuscript preparation. This is an author manuscript without peer review. See [citation metadata](CITATION.cff).
+In his [2021 undergraduate thesis](docs/Undergraduate_Thesis_2021.pdf), Joan Manuel Conza Mondragón developed GenSMax and GenSMax+, derived their recurrences, analyzed comparison counts and memory requirements, and extended the algorithms to two dimensions. He modeled the speedup from processing rows and columns in parallel, implemented and tested both algorithms on CPU and GPU, and proposed processing groups within each line in parallel.
+
+The 2026 extension analyzes oscillations in comparison counts, bounds the relative savings of GenSMax+ and models group-level scheduling. AI tools assisted with these refinements, the new implementations, experimental validation, comparisons with contemporary libraries and manuscript preparation.
+
+This is an author manuscript without peer review. See [citation metadata](CITATION.cff).
 
 
 
 ## Release and license
 
-[Version 1.0.0](https://github.com/doopees/gensmax/releases/tag/v1.0.0) includes the manuscript, thesis and reproducibility archive.
+[Version 1.0.1](https://github.com/doopees/gensmax/releases/tag/v1.0.1) includes the manuscript, thesis and reproducibility archive.
 
 The [MIT License](LICENSE) applies only to the software source code in `.py`, `.cpp`, `.h` and `.cu` files. The manuscript, LaTeX sources, thesis, data, figures, documentation and other materials are excluded from this license.
